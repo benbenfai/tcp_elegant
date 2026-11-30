@@ -22,9 +22,12 @@
  * A larger gap is a high-BDP overshoot: apply ssthresh in one step.
  */
 #define ELEGANT_FAST_CUT_PKTS	32
+/* Rounds the re-base rule is locked out for once loss falsifies a base. */
+#define ELEGANT_LOCK_ROUNDS		32
 struct elegant {
 	u32 rtt_hi[2];
 	u32 bw_hi[2];
+	u32 base_rtt;
 	u32 rtt_curr;
 	u32 rtt_round_min;
 	u32 ratio;
@@ -35,13 +38,15 @@ struct elegant {
 	u32 last_cwnd;
 	u32 pipe_hi[2];
 	u32 filter_stamp;
+	u8  rebase_lock;
 	u8  prev_ca_state:3,
 	    packet_conservation:3;
 };
+
 static u32 elegant_min_rtt(const struct sock *sk)
 {
-	u32 m = tcp_min_rtt(tcp_sk(sk));
-	return m == ~0U ? 0 : m;
+	const struct elegant *ca = inet_csk_ca(sk);
+	return ca->base_rtt;
 }
 static u32 elegant_max_rtt(const struct elegant *ca)
 {
@@ -114,10 +119,7 @@ static u32 elegant_bdp(const struct sock *sk)
 	if (!bw || !rtt)
 		return pipe ? max(pipe, 2U) : 0;
 	bdp = ((u64)bw * rtt) >> BW_SCALE;
-	/* Prefer the unmixed measurement whenever one exists. It can only be
-	 * low: it is taken below the delay gate, so it never reports more
-	 * than the pipe plus the gate's own tolerance.
-	 */
+
 	if ((u64)pipe > bdp)
 		bdp = pipe;
 	return (u32)clamp_t(u64, bdp, 2, U32_MAX);
@@ -148,30 +150,16 @@ static u32 elegant_ssthresh_target(struct sock *sk)
 	u32 bdp = elegant_bdp(sk);
 	if (bdp) {
 		cut = min(cut, bdp + (bdp >> 3));
-		/* Declared, not measured. A flow cannot compute its fair
-		 * share from its own samples, and a floor built from its
-		 * own delivery rate falls every time it yields. A fixed
-		 * fraction of the pipe cannot spiral, and unlike a full-BDP
-		 * floor it does not force N flows to hold N pipes.
-		 */
 		cut = max(cut, min(bdp >> 2, cwnd));
 	}
 	return max(cut, 2U);
 }
-/* Snap only when the distance is a high-BDP overshoot.
- * A small miss around the knee still sheds one segment per RTT.
- */
+
 static u32 elegant_fast_gap(u32 target)
 {
 	return max_t(u32, ELEGANT_FAST_CUT_PKTS, target >> 1);
 }
-/* Authority to shed is earned by having claimed. An ungated round that adds
- * wwf segments buys the right to return wwf; a gated round spends it. The
- * third state of the law is not a branch, it is this account reaching zero:
- * against a flow that never lets the queue drain the gate never turns off, no
- * credit is earned, and the window holds instead of draining away. Solo the
- * shed drains the queue, the gate turns off, and the account refills.
- */
+
 static void elegant_credit_earn(struct sock *sk)
 {
 	struct elegant *ca = inet_csk_ca(sk);
@@ -197,11 +185,7 @@ static void elegant_apply_ssthresh(struct sock *sk)
 		return;
 	tp->snd_ssthresh = min(tp->snd_ssthresh, target);
 	drop = cwnd - target;
-	/* A constant decrease against an increase that scales with the window
-	 * is not a brake. Measured at 10 Gbit: +983 per ungated round against
-	 * -1 per gated round, with the gate on for 95% of rounds, so the
-	 * equilibrium was set by the buffer and not by this controller.
-	 */
+
 	if (drop <= elegant_fast_gap(target))
 		drop = max(1U, drop >> 3);
 	drop = elegant_credit_spend(sk, drop);
@@ -228,12 +212,7 @@ static u32 elegant_wwf_ratio(struct sock *sk)
 	ca->ratio = ratio;
 	return ratio;
 }
-/* The knee, tested on the ACK that carries it, not a round later.
- * elegant_round() can only read ca->rtt_curr, which is the minimum over a
- * window straddling two round boundaries. While the window ramps, that
- * minimum is always the pre-queue round, so the boundary sees the knee one
- * full doubling late and the overshoot is already sent.
- */
+
 static void elegant_ss_knee(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -280,7 +259,7 @@ static void elegant_save_cwnd(struct sock *sk)
 	else
 		ca->prior_cwnd = max(ca->prior_cwnd, tcp_snd_cwnd(tp));
 }
-/* Packet conservation must not undo a high-BDP ssthresh cut. */
+
 static u32 elegant_clamp_cwnd(struct tcp_sock *tp, u32 cwnd)
 {
 	u32 sst = tp->snd_ssthresh;
@@ -288,6 +267,7 @@ static u32 elegant_clamp_cwnd(struct tcp_sock *tp, u32 cwnd)
 		return sst;
 	return cwnd;
 }
+
 static bool elegant_recovery_cwnd(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -342,6 +322,35 @@ static void elegant_slow_start_exit(struct sock *sk)
 				 elegant_ssthresh_target(sk));
 	elegant_apply_ssthresh(sk);
 }
+
+static bool elegant_base_wrong(const struct sock *sk)
+{
+	u32 bw = elegant_max_bw(sk);
+	u32 srtt = tcp_sk(sk)->srtt_us >> 3;
+	u64 pipe_now;
+	if (!bw || !srtt)
+		return false;
+	pipe_now = ((u64)bw * srtt) >> BW_SCALE;
+	return (u64)tcp_snd_cwnd(tcp_sk(sk)) < pipe_now - (pipe_now >> 1);
+}
+
+static void elegant_rebase(struct sock *sk)
+{
+	struct elegant *ca = inet_csk_ca(sk);
+	if (ca->rebase_lock || ca->rtt_curr <= ca->base_rtt)
+		return;
+	ca->base_rtt = ca->rtt_curr;
+}
+
+static void elegant_rebase_fail(struct sock *sk)
+{
+	struct elegant *ca = inet_csk_ca(sk);
+	u32 floor = tcp_min_rtt(tcp_sk(sk));
+	if (!floor || ca->base_rtt <= floor)
+		return;
+	ca->base_rtt = floor;
+	ca->rebase_lock = ELEGANT_LOCK_ROUNDS;
+}
 static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -351,6 +360,8 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 		return;
 	ca->next_rtt_delivered = tp->delivered;
 	ca->round++;
+	if (ca->rebase_lock)
+		ca->rebase_lock--;
 	ca->ratio = 0;
 	ca->packet_conservation = 0;
 	elegant_credit_earn(sk);
@@ -363,8 +374,12 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 		u32 da = elegant_avg_delay(sk);
 		u32 cwnd = tcp_snd_cwnd(tp);
 		if (base && da > (base >> 3) && cwnd > 4 &&
-		    !tcp_in_slow_start(tp))
-			elegant_apply_ssthresh(sk);
+		    !tcp_in_slow_start(tp)) {
+			if (elegant_base_wrong(sk))
+				elegant_rebase(sk);
+			else
+				elegant_apply_ssthresh(sk);
+		}
 	}
 	elegant_slow_start_exit(sk);
 	ca->last_cwnd = tcp_snd_cwnd(tp);
@@ -383,7 +398,14 @@ static void tcp_elegant_cong_control(struct sock *sk, const struct rate_sample *
 	if (rs->rtt_us > 0 &&
 	    (!rs->is_ack_delayed || tcp_in_slow_start(tp))) {
 		u32 rtt_us = max_t(u32, (u32)rs->rtt_us, 1U);
-		u32 pbase = elegant_min_rtt(sk);
+		u32 pbase;
+		/* Downward is always evidence: an RTT below every one seen
+		 * cannot contain a queue. Upward is a judgment, and it is
+		 * taken once per round in elegant_round().
+		 */
+		if (!ca->base_rtt || rtt_us < ca->base_rtt)
+			ca->base_rtt = rtt_us;
+		pbase = elegant_min_rtt(sk);
 		ca->rtt_round_min = ca->rtt_round_min ?
 			min(ca->rtt_round_min, rtt_us) : rtt_us;
 		ca->rtt_hi[1] = max(ca->rtt_hi[1], rtt_us);
@@ -392,6 +414,8 @@ static void tcp_elegant_cong_control(struct sock *sk, const struct rate_sample *
 		    rs->prior_in_flight > ca->pipe_hi[1])
 			ca->pipe_hi[1] = rs->prior_in_flight;
 	}
+	if (rs->losses > 0)
+		elegant_rebase_fail(sk);
 	elegant_round(sk, rs);
 	if (!elegant_recovery_cwnd(sk, rs))
 		elegant_cong_avoid(sk, rs);
