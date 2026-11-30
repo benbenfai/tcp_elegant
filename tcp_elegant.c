@@ -39,8 +39,6 @@ struct elegant {
 	u32 pipe_hi[2];
 	u32 filter_stamp;
 	u8  rebase_lock;
-	u8  prev_ca_state:3,
-	    packet_conservation:3;
 };
 
 static u32 elegant_min_rtt(const struct sock *sk)
@@ -254,48 +252,29 @@ static void elegant_save_cwnd(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct elegant *ca = inet_csk_ca(sk);
-	if (ca->prev_ca_state < TCP_CA_Recovery && !tcp_in_slow_start(tp))
+	if (inet_csk(sk)->icsk_ca_state < TCP_CA_Recovery &&
+	    !tcp_in_slow_start(tp))
 		ca->prior_cwnd = tcp_snd_cwnd(tp);
 	else
 		ca->prior_cwnd = max(ca->prior_cwnd, tcp_snd_cwnd(tp));
 }
 
-static u32 elegant_clamp_cwnd(struct tcp_sock *tp, u32 cwnd)
-{
-	u32 sst = tp->snd_ssthresh;
-	if (sst >= 2 && cwnd > sst && cwnd - sst > elegant_fast_gap(sst))
-		return sst;
-	return cwnd;
-}
-
-static bool elegant_recovery_cwnd(struct sock *sk, const struct rate_sample *rs)
+/* Come back to the measured pipe, never above it, never below what is in
+ * flight: a level, not an edge, so no state has to be remembered.
+ */
+static void elegant_recovery_cwnd(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct elegant *ca = inet_csk_ca(sk);
-	u8 state = inet_csk(sk)->icsk_ca_state;
 	u32 cwnd = tcp_snd_cwnd(tp);
+	u32 pipe = elegant_pipe(sk);
 	if (rs->losses > 0)
 		cwnd = max_t(s32, (s32)cwnd - rs->losses, 1);
-	if (state == TCP_CA_Recovery && ca->prev_ca_state != TCP_CA_Recovery) {
-		ca->packet_conservation = 1;
-		ca->next_rtt_delivered = tp->delivered;
-		elegant_advance_filters(sk);
-		cwnd = tcp_packets_in_flight(tp) + rs->acked_sacked;
-		cwnd = elegant_clamp_cwnd(tp, cwnd);
-	} else if (ca->prev_ca_state >= TCP_CA_Recovery &&
-		   state < TCP_CA_Recovery) {
-		cwnd = max(cwnd, min(ca->prior_cwnd, tp->snd_ssthresh));
-		ca->packet_conservation = 0;
-	}
-	ca->prev_ca_state = state;
-	if (ca->packet_conservation) {
-		cwnd = max(cwnd, tcp_packets_in_flight(tp) + rs->acked_sacked);
-		cwnd = elegant_clamp_cwnd(tp, cwnd);
-		tcp_snd_cwnd_set(tp, min(cwnd, tp->snd_cwnd_clamp));
-		return true;
+	if (pipe && inet_csk(sk)->icsk_ca_state >= TCP_CA_Recovery) {
+		u32 under = min(pipe, tcp_packets_in_flight(tp) + rs->acked_sacked);
+		if (cwnd > under)
+			cwnd = under;
 	}
 	tcp_snd_cwnd_set(tp, min(max(cwnd, 2U), tp->snd_cwnd_clamp));
-	return false;
 }
 static u32 tcp_elegant_ssthresh(struct sock *sk)
 {
@@ -363,7 +342,6 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 	if (ca->rebase_lock)
 		ca->rebase_lock--;
 	ca->ratio = 0;
-	ca->packet_conservation = 0;
 	elegant_credit_earn(sk);
 	if (ca->rtt_round_min) {
 		ca->rtt_curr = ca->rtt_round_min;
@@ -379,6 +357,11 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 				elegant_rebase(sk);
 			else
 				elegant_apply_ssthresh(sk);
+		} else if (base && da <= (base >> 5) && !tcp_in_slow_start(tp)) {
+			u32 want = min(ca->prior_cwnd, elegant_pipe(sk));
+			if (cwnd < want)
+				tcp_snd_cwnd_set(tp,
+					cwnd + ((want - cwnd) >> 3));
 		}
 	}
 	elegant_slow_start_exit(sk);
@@ -417,17 +400,14 @@ static void tcp_elegant_cong_control(struct sock *sk, const struct rate_sample *
 	if (rs->losses > 0)
 		elegant_rebase_fail(sk);
 	elegant_round(sk, rs);
-	if (!elegant_recovery_cwnd(sk, rs))
-		elegant_cong_avoid(sk, rs);
+	elegant_recovery_cwnd(sk, rs);
+	elegant_cong_avoid(sk, rs);
 }
 static void tcp_elegant_set_state(struct sock *sk, u8 new_state)
 {
 	struct elegant *ca = inet_csk_ca(sk);
-	if (new_state == TCP_CA_Loss) {
+	if (new_state == TCP_CA_Loss)
 		ca->ratio = 0;
-		ca->prev_ca_state = TCP_CA_Loss;
-		ca->packet_conservation = 0;
-	}
 }
 static void elegant_init(struct sock *sk)
 {
@@ -436,7 +416,6 @@ static void elegant_init(struct sock *sk)
 	memset(ca, 0, sizeof(*ca));
 	ca->next_rtt_delivered = tp->delivered;
 	ca->prior_cwnd = tcp_snd_cwnd(tp);
-	ca->prev_ca_state = TCP_CA_Open;
 	ca->filter_stamp = tcp_jiffies32;
 	cmpxchg(&sk->sk_pacing_status, SK_PACING_NONE, SK_PACING_NEEDED);
 }
