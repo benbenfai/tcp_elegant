@@ -29,6 +29,16 @@
 #define ELEGANT_FAST_CUT_PKTS	32
 /* Rounds the re-base rule is locked out for once loss falsifies a base. */
 #define ELEGANT_LOCK_ROUNDS		32
+/* Rounds to wait after a cut before judging whether it drained. */
+#define ELEGANT_PROBE_WAIT		2
+/* Consecutive absorbed cuts before the delay gate is suspended. */
+#define ELEGANT_FUTILE_MAX		2
+/* Rounds the gate stays suspended once cuts prove absorbed. */
+#define ELEGANT_GATE_OFF		16
+/* Loss above delivered >> this shift means the growth was wasted. */
+#define ELEGANT_PAID_SHIFT		6
+/* Rounds the detector stands down after an unpaid suspension. */
+#define ELEGANT_COOL_ROUNDS		64
 struct elegant {
 	u32 rtt_hi[2];
 	u32 bw_hi[2];
@@ -43,7 +53,16 @@ struct elegant {
 	u32 last_cwnd;
 	u32 pipe_hi[2];
 	u32 filter_stamp;
+	u32 probe_da;
+	u32 probe_cwnd;
+	u32 probe_cut;
+	u32 off_deliv;
+	u32 off_lost;
 	u8  rebase_lock;
+	u8  cool;
+	u8  probe_wait;
+	u8  futile;
+	u8  gate_off;
 };
 
 static u32 elegant_min_rtt(const struct sock *sk)
@@ -256,9 +275,12 @@ static void elegant_cong_avoid(struct sock *sk, const struct rate_sample *rs)
 			return;
 	}
 	{
+		const struct elegant *ca = inet_csk_ca(sk);
 		u32 base = elegant_min_rtt(sk);
 		u32 da = elegant_fresh_delay(sk);
-		if (base && da > (base >> ELEGANT_DELAY_SHIFT))
+
+		if (base && da > (base >> ELEGANT_DELAY_SHIFT) &&
+		    !ca->gate_off)
 			return;
 	}
 	cwnd = tcp_snd_cwnd(tp);
@@ -277,9 +299,7 @@ static void elegant_save_cwnd(struct sock *sk)
 		ca->prior_cwnd = max(ca->prior_cwnd, tcp_snd_cwnd(tp));
 }
 
-/* Come back to the measured pipe, never above it, never below what is in
- * flight: a level, not an edge, so no state has to be remembered.
- */
+
 static void elegant_recovery_cwnd(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -348,6 +368,63 @@ static void elegant_rebase_fail(struct sock *sk)
 	ca->base_rtt = floor;
 	ca->rebase_lock = ELEGANT_LOCK_ROUNDS;
 }
+
+static bool elegant_cut_drained(const struct sock *sk, u32 da)
+{
+	const struct elegant *ca = inet_csk_ca(sk);
+	u32 pipe = elegant_pipe(sk);
+	u32 srtt = tcp_sk(sk)->srtt_us >> 3;
+	u64 got, want;
+
+	if (!ca->probe_cut || !pipe || !srtt)
+		return true;	/* nothing was cut: conclude nothing */
+	if (da >= ca->probe_da)
+		return false;
+	/* One pipe of packets is one srtt of delay, so probe_cut packets
+	 * should have removed probe_cut * srtt / pipe of it. Half that
+	 * counts as drained; less means a competitor absorbed the cut.
+	 */
+	got = (u64)(ca->probe_da - da) * pipe;
+	want = ((u64)ca->probe_cut * srtt) >> 1;
+	return got >= want;
+}
+
+static void elegant_suspend_judge(struct sock *sk)
+{
+	struct elegant *ca = inet_csk_ca(sk);
+	u32 deliv = tcp_sk(sk)->delivered - ca->off_deliv;
+
+	if (deliv && ca->off_lost > (deliv >> ELEGANT_PAID_SHIFT))
+		ca->cool = ELEGANT_COOL_ROUNDS;
+}
+
+static void elegant_probe_judge(struct sock *sk, u32 da)
+{
+	struct elegant *ca = inet_csk_ca(sk);
+
+	if (ca->gate_off) {
+		if (--ca->gate_off == 0)
+			elegant_suspend_judge(sk);
+		return;
+	}
+	if (ca->cool) {
+		ca->cool--;
+		ca->futile = 0;
+		return;
+	}
+	if (!ca->probe_wait || --ca->probe_wait)
+		return;
+	if (elegant_cut_drained(sk, da)) {
+		ca->futile = 0;
+		return;
+	}
+	if (++ca->futile >= ELEGANT_FUTILE_MAX) {
+		ca->futile = 0;
+		ca->gate_off = ELEGANT_GATE_OFF;
+		ca->off_deliv = tcp_sk(sk)->delivered;
+		ca->off_lost = 0;
+	}
+}
 static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -369,12 +446,18 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 		u32 base = elegant_min_rtt(sk);
 		u32 da = elegant_fresh_delay(sk);
 		u32 cwnd = tcp_snd_cwnd(tp);
+		elegant_probe_judge(sk, da);
 		if (base && da > (base >> ELEGANT_DELAY_SHIFT) && cwnd > 4 &&
 		    !tcp_in_slow_start(tp)) {
-			if (elegant_base_wrong(sk))
+			if (elegant_base_wrong(sk)) {
 				elegant_rebase(sk);
-			else
+			} else if (!ca->gate_off) {
 				elegant_apply_ssthresh(sk);
+				ca->probe_cwnd = cwnd;
+				ca->probe_cut = cwnd - tcp_snd_cwnd(tp);
+				ca->probe_da = da;
+				ca->probe_wait = ELEGANT_PROBE_WAIT;
+			}
 		} else if (base && da <= (base >> 5) && !tcp_in_slow_start(tp)) {
 			u32 want = min(ca->prior_cwnd, elegant_pipe(sk));
 			if (cwnd < want)
@@ -415,8 +498,11 @@ static void tcp_elegant_cong_control(struct sock *sk, const struct rate_sample *
 		    rs->prior_in_flight > ca->pipe_hi[1])
 			ca->pipe_hi[1] = rs->prior_in_flight;
 	}
-	if (rs->losses > 0)
+	if (rs->losses > 0) {
+		if (ca->gate_off)
+			ca->off_lost += rs->losses;
 		elegant_rebase_fail(sk);
+	}
 	elegant_round(sk, rs);
 	elegant_recovery_cwnd(sk, rs);
 	elegant_cong_avoid(sk, rs);
