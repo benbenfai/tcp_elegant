@@ -372,20 +372,23 @@ static void elegant_rebase_fail(struct sock *sk)
 static bool elegant_cut_drained(const struct sock *sk, u32 da)
 {
 	const struct elegant *ca = inet_csk_ca(sk);
+	struct tcp_sock *tp = tcp_sk(sk);
 	u32 pipe = elegant_pipe(sk);
-	u32 srtt = tcp_sk(sk)->srtt_us >> 3;
+	u32 srtt = tp->srtt_us >> 3;
+	u32 cwnd = tcp_snd_cwnd(tp);
+	u32 net;
 	u64 got, want;
 
-	if (!ca->probe_cut || !pipe || !srtt)
-		return true;	/* nothing was cut: conclude nothing */
+	if (!ca->probe_cut || !pipe || !srtt || !ca->probe_cwnd)
+		return true;
+	/* Back to the pre-cut window: we put the packets in again. */
+	if (cwnd + (ca->probe_cut >> 1) >= ca->probe_cwnd)
+		return true;
+	net = ca->probe_cwnd - cwnd;
 	if (da >= ca->probe_da)
 		return false;
-	/* One pipe of packets is one srtt of delay, so probe_cut packets
-	 * should have removed probe_cut * srtt / pipe of it. Half that
-	 * counts as drained; less means a competitor absorbed the cut.
-	 */
 	got = (u64)(ca->probe_da - da) * pipe;
-	want = ((u64)ca->probe_cut * srtt) >> 1;
+	want = ((u64)net * srtt) >> 1;
 	return got >= want;
 }
 
