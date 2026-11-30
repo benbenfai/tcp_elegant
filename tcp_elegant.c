@@ -31,6 +31,9 @@ struct elegant {
 	u32 round;
 	u32 next_rtt_delivered;
 	u32 prior_cwnd;
+	u32 credit;
+	u32 last_cwnd;
+	u32 pipe_hi[2];
 	u32 filter_stamp;
 	u8  prev_ca_state:3,
 	    packet_conservation:3;
@@ -61,6 +64,10 @@ static void elegant_advance_filters(struct sock *sk)
 	if (ca->rtt_hi[1]) {
 		ca->rtt_hi[0] = ca->rtt_hi[1];
 		ca->rtt_hi[1] = 0;
+	}
+	if (ca->pipe_hi[1]) {
+		ca->pipe_hi[0] = ca->pipe_hi[1];
+		ca->pipe_hi[1] = 0;
 	}
 }
 static u32 elegant_avg_delay(const struct sock *sk)
@@ -93,14 +100,26 @@ static u32 elegant_bw_sample(const struct rate_sample *rs)
 	bw = DIV_ROUND_UP_ULL((u64)rs->delivered * BW_UNIT, rs->interval_us);
 	return min_t(u64, bw, U32_MAX);
 }
+static u32 elegant_pipe(const struct sock *sk)
+{
+	const struct elegant *ca = inet_csk_ca(sk);
+	return max(ca->pipe_hi[0], ca->pipe_hi[1]);
+}
 static u32 elegant_bdp(const struct sock *sk)
 {
 	u32 bw = elegant_max_bw(sk);
 	u32 rtt = elegant_min_rtt(sk);
+	u32 pipe = elegant_pipe(sk);
 	u64 bdp;
 	if (!bw || !rtt)
-		return 0;
+		return pipe ? max(pipe, 2U) : 0;
 	bdp = ((u64)bw * rtt) >> BW_SCALE;
+	/* Prefer the unmixed measurement whenever one exists. It can only be
+	 * low: it is taken below the delay gate, so it never reports more
+	 * than the pipe plus the gate's own tolerance.
+	 */
+	if ((u64)pipe > bdp)
+		bdp = pipe;
 	return (u32)clamp_t(u64, bdp, 2, U32_MAX);
 }
 static u64 fast_sqrt(u64 x)
@@ -129,7 +148,13 @@ static u32 elegant_ssthresh_target(struct sock *sk)
 	u32 bdp = elegant_bdp(sk);
 	if (bdp) {
 		cut = min(cut, bdp + (bdp >> 3));
-		cut = max(cut, min(bdp, cwnd));
+		/* Declared, not measured. A flow cannot compute its fair
+		 * share from its own samples, and a floor built from its
+		 * own delivery rate falls every time it yields. A fixed
+		 * fraction of the pipe cannot spiral, and unlike a full-BDP
+		 * floor it does not force N flows to hold N pipes.
+		 */
+		cut = max(cut, min(bdp >> 2, cwnd));
 	}
 	return max(cut, 2U);
 }
@@ -140,18 +165,47 @@ static u32 elegant_fast_gap(u32 target)
 {
 	return max_t(u32, ELEGANT_FAST_CUT_PKTS, target >> 1);
 }
+/* Authority to shed is earned by having claimed. An ungated round that adds
+ * wwf segments buys the right to return wwf; a gated round spends it. The
+ * third state of the law is not a branch, it is this account reaching zero:
+ * against a flow that never lets the queue drain the gate never turns off, no
+ * credit is earned, and the window holds instead of draining away. Solo the
+ * shed drains the queue, the gate turns off, and the account refills.
+ */
+static void elegant_credit_earn(struct sock *sk)
+{
+	struct elegant *ca = inet_csk_ca(sk);
+	u32 cwnd = tcp_snd_cwnd(tcp_sk(sk));
+	if (cwnd > ca->last_cwnd)
+		ca->credit = min(ca->credit + (cwnd - ca->last_cwnd), cwnd);
+}
+static u32 elegant_credit_spend(struct sock *sk, u32 want)
+{
+	struct elegant *ca = inet_csk_ca(sk);
+	u32 step = min(want, ca->credit);
+	ca->credit -= step;
+	return step;
+}
+
 static void elegant_apply_ssthresh(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	u32 cwnd = tcp_snd_cwnd(tp);
 	u32 target = elegant_ssthresh_target(sk);
+	u32 drop;
 	if (cwnd <= target)
 		return;
 	tp->snd_ssthresh = min(tp->snd_ssthresh, target);
-	if (cwnd - target > elegant_fast_gap(target))
-		tcp_snd_cwnd_set(tp, max(target, 4U));
-	else
-		tcp_snd_cwnd_set(tp, max(cwnd - 1, 4U));
+	drop = cwnd - target;
+	/* A constant decrease against an increase that scales with the window
+	 * is not a brake. Measured at 10 Gbit: +983 per ungated round against
+	 * -1 per gated round, with the gate on for 95% of rounds, so the
+	 * equilibrium was set by the buffer and not by this controller.
+	 */
+	if (drop <= elegant_fast_gap(target))
+		drop = max(1U, drop >> 3);
+	drop = elegant_credit_spend(sk, drop);
+	tcp_snd_cwnd_set(tp, max(cwnd - drop, 4U));
 }
 static u32 elegant_wwf_ratio(struct sock *sk)
 {
@@ -299,6 +353,7 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 	ca->round++;
 	ca->ratio = 0;
 	ca->packet_conservation = 0;
+	elegant_credit_earn(sk);
 	if (ca->rtt_round_min) {
 		ca->rtt_curr = ca->rtt_round_min;
 		ca->rtt_round_min = 0;
@@ -312,6 +367,7 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 			elegant_apply_ssthresh(sk);
 	}
 	elegant_slow_start_exit(sk);
+	ca->last_cwnd = tcp_snd_cwnd(tp);
 	if (after(tcp_jiffies32, ca->filter_stamp + FILTER_RESET_JIFFIES) ||
 	    (ca->round >= FILTER_ROUND_THRESH && elegant_delay_stale(sk)))
 		elegant_advance_filters(sk);
@@ -327,9 +383,14 @@ static void tcp_elegant_cong_control(struct sock *sk, const struct rate_sample *
 	if (rs->rtt_us > 0 &&
 	    (!rs->is_ack_delayed || tcp_in_slow_start(tp))) {
 		u32 rtt_us = max_t(u32, (u32)rs->rtt_us, 1U);
+		u32 pbase = elegant_min_rtt(sk);
 		ca->rtt_round_min = ca->rtt_round_min ?
 			min(ca->rtt_round_min, rtt_us) : rtt_us;
 		ca->rtt_hi[1] = max(ca->rtt_hi[1], rtt_us);
+		/* Queue empty: inflight is the pipe, measured not estimated. */
+		if (pbase && rtt_us <= pbase + (pbase >> 3) &&
+		    rs->prior_in_flight > ca->pipe_hi[1])
+			ca->pipe_hi[1] = rs->prior_in_flight;
 	}
 	elegant_round(sk, rs);
 	if (!elegant_recovery_cwnd(sk, rs))
