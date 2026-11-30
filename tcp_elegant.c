@@ -9,6 +9,11 @@
 #define tcp_snd_cwnd(tp)		((tp)->snd_cwnd)
 #define tcp_snd_cwnd_set(tp, val)	((tp)->snd_cwnd = (val))
 #endif
+/* The politeness knob. The gate cuts and blocks growth when the average
+ * delay exceeds base >> this. 3 is the scavenger profile this module was
+ * measured as; 2 is the daily profile, and analysis 21 prices it.
+ */
+#define ELEGANT_DELAY_SHIFT	3
 #define ELEGANT_MD_SCALE	3
 #define ELEGANT_SCALE		3
 #define ELEGANT_UNIT		(1 << ELEGANT_SCALE)
@@ -224,6 +229,19 @@ static void elegant_ss_knee(struct sock *sk, const struct rate_sample *rs)
 	 */
 	tp->snd_ssthresh = tcp_snd_cwnd(tp);
 }
+
+static u32 elegant_fresh_delay(const struct sock *sk)
+{
+	const struct elegant *ca = inet_csk_ca(sk);
+	u32 base = elegant_min_rtt(sk);
+	u32 cur = ca->rtt_round_min ? ca->rtt_round_min : ca->rtt_curr;
+
+	if (!cur)
+		cur = tcp_sk(sk)->srtt_us >> 3;
+	if (!base || cur <= base)
+		return 0;
+	return cur - base;
+}
 static void elegant_cong_avoid(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -239,8 +257,8 @@ static void elegant_cong_avoid(struct sock *sk, const struct rate_sample *rs)
 	}
 	{
 		u32 base = elegant_min_rtt(sk);
-		u32 da = elegant_avg_delay(sk);
-		if (base && da > (base >> 3))
+		u32 da = elegant_fresh_delay(sk);
+		if (base && da > (base >> ELEGANT_DELAY_SHIFT))
 			return;
 	}
 	cwnd = tcp_snd_cwnd(tp);
@@ -349,9 +367,9 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 	}
 	{
 		u32 base = elegant_min_rtt(sk);
-		u32 da = elegant_avg_delay(sk);
+		u32 da = elegant_fresh_delay(sk);
 		u32 cwnd = tcp_snd_cwnd(tp);
-		if (base && da > (base >> 3) && cwnd > 4 &&
+		if (base && da > (base >> ELEGANT_DELAY_SHIFT) && cwnd > 4 &&
 		    !tcp_in_slow_start(tp)) {
 			if (elegant_base_wrong(sk))
 				elegant_rebase(sk);
