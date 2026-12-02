@@ -230,7 +230,8 @@ static void elegant_cong_avoid(struct sock *sk, const struct rate_sample *rs)
 	}
 	cwnd = tcp_snd_cwnd(tp);
 	wwf = ((u32)fast_sqrt(cwnd) * elegant_wwf_ratio(sk)) >> ELEGANT_SCALE;
-	wwf = max(wwf, 1U);
+
+	wwf = clamp_t(u32, wwf, 1U, max(cwnd >> 2, 1U));
 	tcp_cong_avoid_ai(tp, cwnd, min_t(u64, (u64)wwf * acked, U32_MAX));
 }
 static void elegant_save_cwnd(struct sock *sk)
@@ -369,7 +370,7 @@ static void tcp_elegant_cong_control(struct sock *sk, const struct rate_sample *
 		ca->rtt_round_min = ca->rtt_round_min ?
 			min(ca->rtt_round_min, rtt_us) : rtt_us;
 		ca->rtt_hi[1] = max(ca->rtt_hi[1], rtt_us);
-		/* Queue empty: inflight is the pipe, measured not estimated. */
+
 		if (pbase && rtt_us <= pbase + (pbase >> 3) &&
 		    rs->prior_in_flight > ca->pipe_hi[1])
 			ca->pipe_hi[1] = rs->prior_in_flight;
