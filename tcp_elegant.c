@@ -33,6 +33,8 @@ struct elegant {
 	u32 last_cwnd;
 	u32 pipe_hi[2];
 	u32 filter_stamp;
+	u32 bw_last;
+	u32 bw_prev;
 };
 
 static u32 elegant_min_rtt(const struct sock *sk)
@@ -134,7 +136,7 @@ static u64 fast_sqrt(u64 x)
 	}
 	return result;
 }
-/* Knee is 1.125 BDP. The 7/8 cut still applies when BDP is unknown. */
+
 static u32 elegant_ssthresh_target(struct sock *sk)
 {
 	u32 cwnd = tcp_snd_cwnd(tcp_sk(sk));
@@ -157,10 +159,7 @@ static void elegant_apply_ssthresh(struct sock *sk)
 	if (cwnd <= target)
 		return;
 	tp->snd_ssthresh = min(tp->snd_ssthresh, target);
-	/* One law for the cut: come down to the knee, but give back no
-	 * more than this round's growth, so a window that did not grow
-	 * into this queue is not charged for it.
-	 */
+
 	drop = min(cwnd - target,
 		   cwnd > ca->last_cwnd ? cwnd - ca->last_cwnd : 1U);
 	tcp_snd_cwnd_set(tp, max(cwnd - drop, 4U));
@@ -195,9 +194,7 @@ static void elegant_ss_knee(struct sock *sk, const struct rate_sample *rs)
 		return;
 	if ((u32)rs->rtt_us <= base + (base >> 3))
 		return;
-	/* Full pipe. Hand the window to the WWF law where it stands: the
-	 * delay gate owns it from here, so nothing is cut here.
-	 */
+
 	tp->snd_ssthresh = tcp_snd_cwnd(tp);
 }
 
@@ -249,9 +246,6 @@ static void elegant_save_cwnd(struct sock *sk)
 		ca->prior_cwnd = max(ca->prior_cwnd, tcp_snd_cwnd(tp));
 }
 
-/* Come back to the measured pipe, never above it, never below what is in
- * flight: a level, not an edge, so no state has to be remembered.
- */
 static void elegant_recovery_cwnd(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -285,7 +279,7 @@ static void elegant_slow_start_exit(struct sock *sk)
 	    elegant_avg_delay(sk) < base) {
 		return;
 	}
-	/* Full pipe: threshold is the knee, not 3/4 of the inflated window. */
+
 	tp->snd_ssthresh = min_t(u32, tp->snd_ssthresh,
 				 elegant_ssthresh_target(sk));
 	elegant_apply_ssthresh(sk);
@@ -307,9 +301,6 @@ static void elegant_rebase(struct sock *sk)
 	struct elegant *ca = inet_csk_ca(sk);
 	u32 base = ca->base_rtt;
 
-	/* A swing re-visits its trough and a path that moved does not.
-	 * A margin on the rise is the stateless form of that test.
-	 */
 	if (!base || ca->rtt_curr <= base + (base >> 2))
 		return;
 	ca->base_rtt = ca->rtt_curr;
@@ -347,14 +338,15 @@ static void elegant_round(struct sock *sk, const struct rate_sample *rs)
 				elegant_rebase(sk);
 			else
 				elegant_apply_ssthresh(sk);
-		} else if (base && da <= (base >> 5) && !tcp_in_slow_start(tp)) {
-			u32 want = min(ca->prior_cwnd, elegant_pipe(sk));
-			if (cwnd < want)
-				tcp_snd_cwnd_set(tp,
-					cwnd + ((want - cwnd) >> 3));
+		} else if (!tcp_in_slow_start(tp) && ca->bw_prev &&
+			   ca->bw_last > ca->bw_prev + (ca->bw_prev >> 3)) {
+
+			tp->snd_ssthresh = TCP_INFINITE_SSTHRESH;
 		}
 	}
 	elegant_slow_start_exit(sk);
+	ca->bw_prev = ca->bw_last;
+	ca->bw_last = elegant_max_bw(sk);
 	ca->last_cwnd = tcp_snd_cwnd(tp);
 	if (after(tcp_jiffies32, ca->filter_stamp + FILTER_RESET_JIFFIES) ||
 	    (ca->round >= FILTER_ROUND_THRESH && elegant_delay_stale(sk)))
@@ -372,17 +364,14 @@ static void tcp_elegant_cong_control(struct sock *sk, const struct rate_sample *
 	    (!rs->is_ack_delayed || tcp_in_slow_start(tp))) {
 		u32 rtt_us = max_t(u32, (u32)rs->rtt_us, 1U);
 		u32 pbase;
-		/* Downward is always evidence: an RTT below every one seen
-		 * cannot contain a queue. Upward is a judgment, and it is
-		 * taken once per round in elegant_round().
-		 */
+
 		if (!ca->base_rtt || rtt_us < ca->base_rtt)
 			ca->base_rtt = rtt_us;
 		pbase = elegant_min_rtt(sk);
 		ca->rtt_round_min = ca->rtt_round_min ?
 			min(ca->rtt_round_min, rtt_us) : rtt_us;
 		ca->rtt_hi[1] = max(ca->rtt_hi[1], rtt_us);
-		/* Queue empty: inflight is the pipe, measured not estimated. */
+
 		if (pbase && rtt_us <= pbase + (pbase >> 3) &&
 		    rs->prior_in_flight > ca->pipe_hi[1])
 			ca->pipe_hi[1] = rs->prior_in_flight;
