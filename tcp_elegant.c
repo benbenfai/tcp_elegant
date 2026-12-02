@@ -142,10 +142,8 @@ static u32 elegant_ssthresh_target(struct sock *sk)
 	u32 cwnd = tcp_snd_cwnd(tcp_sk(sk));
 	u32 cut = cwnd - (cwnd >> ELEGANT_MD_SCALE);
 	u32 bdp = elegant_bdp(sk);
-	if (bdp) {
-		cut = min(cut, bdp + (bdp >> 3));
+	if (bdp)
 		cut = max(cut, min(bdp >> 2, cwnd));
-	}
 	return max(cut, 2U);
 }
 
@@ -371,7 +369,7 @@ static void tcp_elegant_cong_control(struct sock *sk, const struct rate_sample *
 		ca->rtt_round_min = ca->rtt_round_min ?
 			min(ca->rtt_round_min, rtt_us) : rtt_us;
 		ca->rtt_hi[1] = max(ca->rtt_hi[1], rtt_us);
-
+		/* Queue empty: inflight is the pipe, measured not estimated. */
 		if (pbase && rtt_us <= pbase + (pbase >> 3) &&
 		    rs->prior_in_flight > ca->pipe_hi[1])
 			ca->pipe_hi[1] = rs->prior_in_flight;
